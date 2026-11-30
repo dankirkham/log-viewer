@@ -190,6 +190,81 @@ fn raw(t: u8, b: &[u8]) -> f64 {
         _ => unreachable!("validated type"),
     }
 }
+
+struct HeaderLayout {
+    version: u16,
+    info_start: usize,
+    data_start: usize,
+    record_len: usize,
+    field_count: usize,
+    header_len: usize,
+    descriptor_len: usize,
+}
+
+fn header_layout(bytes: &[u8]) -> Result<HeaderLayout, String> {
+    const SIGNATURE: [u8; 6] = [0x4d, 0x4c, 0x56, 0x4c, 0x47, 0x00];
+    if bytes.len() < 8 || bytes[..6] != SIGNATURE {
+        return Err("Not a supported binary log (unrecognized header signature)".into());
+    }
+    let version = u16be(&bytes[6..8]);
+    let (info_start, data_start, record_len, field_count, header_len, descriptor_len): (
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ) = match version {
+        1 => {
+            if bytes.len() < 22 {
+                return Err("Invalid header offsets or truncated field descriptors".into());
+            }
+            (
+                u16be(&bytes[12..14]) as usize,
+                u16be(&bytes[16..18]) as usize,
+                u16be(&bytes[18..20]) as usize,
+                u16be(&bytes[20..22]) as usize,
+                22,
+                55,
+            )
+        }
+        2 => {
+            if bytes.len() < 24 {
+                return Err("Invalid header offsets or truncated field descriptors".into());
+            }
+            (
+                u32be(&bytes[12..16]) as usize,
+                u32be(&bytes[16..20]) as usize,
+                u16be(&bytes[20..22]) as usize,
+                u16be(&bytes[22..24]) as usize,
+                24,
+                89,
+            )
+        }
+        other => return Err(format!("Unsupported binary log revision {other}")),
+    };
+    let desc_end = field_count
+        .checked_mul(descriptor_len)
+        .and_then(|size| header_len.checked_add(size))
+        .ok_or("Field descriptor offset overflow")?;
+    if desc_end > bytes.len()
+        || data_start < desc_end
+        || data_start > bytes.len()
+        || (info_start != 0 && (info_start < desc_end || info_start > data_start))
+    {
+        return Err("Invalid header offsets or truncated field descriptors".into());
+    }
+    Ok(HeaderLayout {
+        version,
+        info_start,
+        data_start,
+        record_len,
+        field_count,
+        header_len,
+        descriptor_len,
+    })
+}
+
 fn tune(bytes: &[u8], metadata: &mut Metadata) {
     let marker = b"NEW_INFO_PROVIDER,LogStart_MAIN_TUNE,";
     let Some(m) = bytes.windows(marker.len()).position(|w| w == marker) else {
@@ -247,36 +322,26 @@ fn tune(bytes: &[u8], metadata: &mut Metadata) {
     }
 }
 
-/// Parse the supported binary log container. Unknown revisions and block types are rejected.
+/// Parse supported binary log revisions 1 and 2. Unknown revisions and block types are rejected.
 pub fn parse(bytes: &[u8]) -> Result<Dataset, String> {
-    const SIGNATURE: [u8; 6] = [0x4d, 0x4c, 0x56, 0x4c, 0x47, 0x00];
-    if bytes.len() < 24 || bytes[..6] != SIGNATURE {
-        return Err("Not a supported binary log (unrecognized header signature)".into());
-    }
-    let version = u16be(&bytes[6..8]);
-    if version != 2 {
-        return Err(format!("Unsupported binary log revision {version}"));
-    }
-    let info_start = u32be(&bytes[12..16]) as usize;
-    let data_start = u32be(&bytes[16..20]) as usize;
-    let record_len = u16be(&bytes[20..22]) as usize;
-    let count = u16be(&bytes[22..24]) as usize;
-    let desc_end = 24usize
-        .checked_add(count * 89)
-        .ok_or("Field count overflow")?;
-    if desc_end > bytes.len()
-        || data_start < desc_end
-        || data_start > bytes.len()
-        || (info_start != 0 && (info_start < desc_end || info_start > data_start))
-    {
-        return Err("Invalid header offsets or truncated field descriptors".into());
-    }
-    let mut fields = Vec::with_capacity(count);
-    let mut widths = Vec::with_capacity(count);
+    let header = header_layout(bytes)?;
+    let HeaderLayout {
+        version,
+        info_start,
+        data_start,
+        record_len,
+        field_count,
+        header_len,
+        descriptor_len,
+    } = header;
+    let desc_end = header_len + field_count * descriptor_len;
+    let mut fields = Vec::with_capacity(field_count);
+    let mut widths = Vec::with_capacity(field_count);
     let mut total = 0usize;
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
-    for id in 0..count {
-        let d = &bytes[24 + id * 89..24 + (id + 1) * 89];
+    for id in 0..field_count {
+        let descriptor_start = header_len + id * descriptor_len;
+        let d = &bytes[descriptor_start..descriptor_start + descriptor_len];
         let t = d[0];
         let width = size(t).ok_or_else(|| format!("Unsupported field type {t} for field {id}"))?;
         total += width;
@@ -317,7 +382,11 @@ pub fn parse(bytes: &[u8]) -> Result<Dataset, String> {
             id,
             name,
             unit,
-            category: string(&d[55..89])?,
+            category: if version == 2 {
+                string(&d[55..89])?
+            } else {
+                String::new()
+            },
             source_type: Some(t),
             provenance: Provenance::Source,
             display_style: d[45],
@@ -359,7 +428,7 @@ pub fn parse(bytes: &[u8]) -> Result<Dataset, String> {
             .collect();
         tune(info, &mut metadata);
     }
-    let mut columns = vec![Vec::new(); count];
+    let mut columns = vec![Vec::new(); field_count];
     let mut pos = data_start;
     let mut row = 0usize;
     while pos < bytes.len() {
@@ -444,7 +513,7 @@ pub fn parse(bytes: &[u8]) -> Result<Dataset, String> {
         elapsed,
         metadata,
         by_name,
-        stats: (0..count).map(|_| OnceLock::new()).collect(),
+        stats: (0..field_count).map(|_| OnceLock::new()).collect(),
     };
     crate::analysis::derived::install(&mut data);
     Ok(data)
@@ -469,11 +538,10 @@ pub fn crop(bytes: &[u8], dataset: &Dataset, start: f64, end: f64) -> Result<Vec
         return Err("Crop range does not contain any recorded samples".into());
     }
 
-    if bytes.len() < 24 || bytes[..6] != [0x4d, 0x4c, 0x56, 0x4c, 0x47, 0x00] {
-        return Err("Source bytes are not a supported binary log".into());
-    }
-    let data_start = u32be(&bytes[16..20]) as usize;
-    let record_len = u16be(&bytes[20..22]) as usize;
+    let header = header_layout(bytes)
+        .map_err(|_| "Source bytes are not a supported binary log".to_owned())?;
+    let data_start = header.data_start;
+    let record_len = header.record_len;
     if data_start > bytes.len() {
         return Err("Source log has an invalid data offset".into());
     }

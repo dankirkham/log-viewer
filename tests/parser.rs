@@ -27,6 +27,52 @@ fn fixture(times: &[f32]) -> Vec<u8> {
     }
     b
 }
+
+fn field_v1(kind: u8, name: &str, unit: &str) -> Vec<u8> {
+    let mut field = vec![0; 55];
+    field[0] = kind;
+    field[1..1 + name.len()].copy_from_slice(name.as_bytes());
+    field[35..35 + unit.len()].copy_from_slice(unit.as_bytes());
+    field[46..50].copy_from_slice(&1f32.to_be_bytes());
+    field
+}
+
+fn fixture_v1(times: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&[0x4d, 0x4c, 0x56, 0x4c, 0x47, 0x00, 0x00, 0x01]);
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(&0u16.to_be_bytes()); // information offset
+    bytes.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    bytes.extend_from_slice(&132u16.to_be_bytes()); // data offset after 2 descriptors
+    bytes.extend_from_slice(&6u16.to_be_bytes()); // record length
+    bytes.extend_from_slice(&2u16.to_be_bytes()); // field count
+    bytes.extend(field_v1(7, "Time", "s"));
+    bytes.extend(field_v1(2, "RPM", "rpm"));
+    for (index, time) in times.iter().enumerate() {
+        let mut record = time.to_be_bytes().to_vec();
+        record.extend_from_slice(&1000u16.to_be_bytes());
+        bytes.extend_from_slice(&[0, index as u8, 0, 0]);
+        bytes.extend_from_slice(&record);
+        bytes.push(record.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)));
+    }
+    bytes
+}
+
+#[test]
+fn revision_one_logs_parse_and_crop_without_inventing_categories() {
+    let original = fixture_v1(&[0.0, 0.5, 1.0]);
+    let dataset = parse(&original).unwrap();
+    assert_eq!(dataset.timestamps, [0.0, 0.5, 1.0]);
+    assert_eq!(dataset.elapsed, [0.0, 0.5, 1.0]);
+    assert_eq!(dataset.fields[0].category, "");
+    assert_eq!(dataset.columns[1], [Some(1000.0); 3]);
+
+    let cropped = log_viewer::log::crop(&original, &dataset, 0.5, 1.0).unwrap();
+    let parsed_crop = parse(&cropped).unwrap();
+    assert_eq!(parsed_crop.timestamps, [0.5, 1.0]);
+    assert_eq!(parsed_crop.columns[1], [Some(1000.0); 2]);
+}
+
 #[test]
 fn rows_lookup_duplicates_and_metadata() {
     let d = parse(&fixture(&[10., 10., 11.])).unwrap();
